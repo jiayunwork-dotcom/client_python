@@ -109,6 +109,30 @@ class CollectorRegistry(Collector):
         names = set(names)
         return RestrictedRegistry(names, self)
 
+    def public_counters(self, path, *, keep_labels) -> "CollectorRegistry":
+        """Returns a registry publishing Counters without their internal labels.
+
+        Only the Counter families named in ``keep_labels`` are published, and
+        only the labels listed there are retained.  Counters are turned into
+        per-source cumulative sums so that source restarts and temporarily
+        missing sources are handled; the bookkeeping is stored in the local
+        state file ``path`` shared by all scrapers using the same path.
+
+        ``keep_labels`` maps each Counter family name to the label names to
+        keep for that family; an empty list publishes one merged sample.
+
+        The returned registry is intended for generate_latest, make_wsgi_app
+        and make_asgi_app.  The original registry is left untouched.
+
+        Intended usage is:
+            public = REGISTRY.public_counters(
+                '/var/lib/myapp/counters.json',
+                keep_labels={'requests_total': ['method']})
+            make_wsgi_app(public)
+        """
+        from .public_counters import make_public_counters_registry
+        return make_public_counters_registry(self, path, keep_labels)
+
     def set_target_info(self, labels: Optional[Dict[str, str]]) -> None:
         with self._lock:
             if labels:

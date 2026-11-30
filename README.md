@@ -425,6 +425,64 @@ write_to_textfile('/configured/textfile/path/raid.prom', registry)
 A separate registry is used, as the default registry may contain other metrics
 such as those from the Process Collector.
 
+### Publishing Counters with Labels Removed
+
+Sometimes a Counter carries labels describing the source (for example an
+instance or a host) which must not leave the local network. `public_counters`
+builds a second registry that publishes the configured Counter families with
+only the labels you keep, and it keeps per-source bookkeeping in a local state
+file so that source restarts and temporarily missing sources do not corrupt the
+exposed totals.
+
+```python
+from prometheus_client import CollectorRegistry, Counter, make_wsgi_app
+
+registry = CollectorRegistry()
+requests_total = Counter(
+    'requests_total', 'Requests handled', ['region', 'instance'],
+    registry=registry)
+requests_total.labels('eu', '10.0.0.1').inc()
+
+public = registry.public_counters(
+    '/var/lib/myapp/public-counters-state.json',
+    keep_labels={'requests_total': ['region']})
+
+app = make_wsgi_app(public)  # or make_asgi_app(public), or generate_latest(public)
+```
+
+The arguments are:
+
+* `path` is the local state file. Several scrapers may use the same path; their
+  results are equivalent to scraping one after another.
+* `keep_labels` maps each Counter family name to the labels to keep. Counters
+  are identified by family name, so `keep_labels={'requests_total': ['region']}`
+  refers to a `Counter` declared as either `requests` or `requests_total`. An
+  empty list publishes a single sample with no labels. Families not listed are
+  not published, and the original registry is left untouched.
+
+On every scrape the original registry is collected once. For each source (a
+Counter family plus its full label set) the first reading is counted in full;
+later readings add the difference, a smaller reading is treated as a restart
+and adds the whole new value, and an equal reading adds nothing. These
+per-source increments are then merged by the retained labels. A source that is
+missing from a scrape keeps its accumulated total and last reading, and resumes
+comparing when it reappears. The published samples only contain `_total` and the
+retained labels; no `_created`, timestamp, exemplar or original help text is
+included.
+
+All observations made by one scrape are committed together, and the state file
+is replaced atomically, so an interruption leaves either the state before or
+after the whole batch.
+
+If the configuration in an existing state file differs, `public_counters`
+raises `ValueError`. A scrape also fails as a whole (raising `ValueError` from
+`collect`/`generate_latest`, and serving HTTP 503 with the body
+`public counters unavailable` from the WSGI and ASGI apps) when a configured
+family is not a Counter, when sources repeat within a batch, when a retained
+label is missing from a source, when a reading is negative or non-finite, or
+when the accumulated total would not be finite. Nothing from a failed batch is
+recorded.
+
 ## Exporting to a Pushgateway
 
 The [Pushgateway](https://github.com/prometheus/pushgateway)

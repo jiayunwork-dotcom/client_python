@@ -125,12 +125,27 @@ def make_wsgi_app(registry: CollectorRegistry = REGISTRY, disable_compression: b
             output = b''
         else:
             # Bake output
-            status, headers, output = _bake_output(registry, accept_header, accept_encoding_header, params, disable_compression)
+            try:
+                status, headers, output = _bake_output(registry, accept_header, accept_encoding_header, params, disable_compression)
+            except ValueError:
+                if not _is_public_counters_registry(registry):
+                    raise
+                status, headers, output = _public_counters_unavailable()
         # Return output
         start_response(status, headers)
         return [output]
 
     return prometheus_app
+
+
+def _is_public_counters_registry(registry) -> bool:
+    from .public_counters import is_public_counters_registry
+    return is_public_counters_registry(registry)
+
+
+def _public_counters_unavailable() -> Tuple[str, List[Tuple[str, str]], bytes]:
+    from .public_counters import PUBLIC_COUNTERS_UNAVAILABLE
+    return '503 Service Unavailable', [('Content-Type', 'text/plain')], PUBLIC_COUNTERS_UNAVAILABLE
 
 
 class _SilentHandler(WSGIRequestHandler):

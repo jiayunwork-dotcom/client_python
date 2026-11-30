@@ -21,7 +21,18 @@ def make_asgi_app(registry: CollectorRegistry = REGISTRY, disable_compression: b
             if name.decode("utf8").lower() == 'accept-encoding'
         ])
         # Bake output
-        status, headers, output = _bake_output(registry, accept_header, accept_encoding_header, params, disable_compression)
+        try:
+            status, headers, output = _bake_output(registry, accept_header, accept_encoding_header, params, disable_compression)
+        except ValueError:
+            from .public_counters import is_public_counters_registry
+            if not is_public_counters_registry(registry):
+                raise
+            from .public_counters import PUBLIC_COUNTERS_UNAVAILABLE
+            status, headers, output = (
+                '503 Service Unavailable',
+                [('Content-Type', 'text/plain')],
+                PUBLIC_COUNTERS_UNAVAILABLE,
+            )
         formatted_headers = []
         for header in headers:
             formatted_headers.append(tuple(x.encode('utf8') for x in header))
