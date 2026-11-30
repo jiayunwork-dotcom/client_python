@@ -3,7 +3,7 @@ from threading import Lock
 import warnings
 
 from .mmap_dict import mmap_key, MmapedDict
-from .multiprocess import register_livesum_labelset
+from .multiprocess import register_livesum_labelset, verify_active_generation
 
 
 class MutexValue:
@@ -58,8 +58,17 @@ def MultiProcessValue(process_identifier=os.getpid):
 
         _multiprocess = True
 
-        def __init__(self, typ, metric_name, name, labelnames, labelvalues, multiprocess_mode='', max_labelsets=None, **kwargs):
-            self._params = typ, metric_name, name, labelnames, labelvalues, multiprocess_mode, max_labelsets
+        def __init__(self, typ, metric_name, name, labelnames, labelvalues, multiprocess_mode='', max_labelsets=None, process_generation=None, **kwargs):
+            if process_generation is not None:
+                if isinstance(process_generation, bool) or not isinstance(process_generation, int) \
+                        or process_generation <= 0:
+                    raise ValueError('process_generation must be a positive integer')
+                if max_labelsets is None:
+                    raise ValueError(
+                        'process_generation can only be used on a Gauge with max_labelsets')
+            self._params = (
+                typ, metric_name, name, labelnames, labelvalues,
+                multiprocess_mode, max_labelsets, process_generation)
             # This deprecation warning can go away in a few releases when removing the compatibility
             if 'prometheus_multiproc_dir' in os.environ and 'PROMETHEUS_MULTIPROC_DIR' not in os.environ:
                 os.environ['PROMETHEUS_MULTIPROC_DIR'] = os.environ['prometheus_multiproc_dir']
@@ -73,19 +82,31 @@ def MultiProcessValue(process_identifier=os.getpid):
                     self.__register()
                 values.append(self)
 
+        @property
+        def _process_generation(self):
+            return self._params[7]
+
         def __reset(self):
-            typ, metric_name, name, labelnames, labelvalues, multiprocess_mode, max_labelsets = self._params
+            typ, metric_name, name, labelnames, labelvalues, \
+                multiprocess_mode, max_labelsets, process_generation = self._params
             if typ == 'gauge':
                 file_prefix = typ + '_' + multiprocess_mode
             else:
                 file_prefix = typ
-            if file_prefix not in files:
+            if process_generation is None:
+                cache_key = file_prefix
+                file_stem = '{}_{}'.format(file_prefix, pid['value'])
+            else:
+                cache_key = '{}_g{}'.format(file_prefix, process_generation)
+                file_stem = '{}_{}_g{}'.format(
+                    file_prefix, pid['value'], process_generation)
+            if cache_key not in files:
                 filename = os.path.join(
                     os.environ.get('PROMETHEUS_MULTIPROC_DIR'),
-                    '{}_{}.db'.format(file_prefix, pid['value']))
+                    '{}.db'.format(file_stem))
 
-                files[file_prefix] = MmapedDict(filename)
-            self._file = files[file_prefix]
+                files[cache_key] = MmapedDict(filename)
+            self._file = files[cache_key]
             self._key = mmap_key(metric_name, name, labelnames, labelvalues)
             if max_labelsets is None:
                 self._registered = True
@@ -96,14 +117,29 @@ def MultiProcessValue(process_identifier=os.getpid):
                 self._registered = False
                 self._value = 0.0
 
+        def __verify_generation(self):
+            # Lock must be held by the caller.
+            generation = self._process_generation
+            if generation is not None:
+                verify_active_generation(
+                    os.environ.get('PROMETHEUS_MULTIPROC_DIR'),
+                    pid['value'], generation)
+
         def __register(self):
             # Lock must be held by the caller.
-            typ, metric_name, name, labelnames, labelvalues, multiprocess_mode, max_labelsets = self._params
+            _, metric_name, _, labelnames, labelvalues, _, max_labelsets, \
+                process_generation = self._params
+
+            def before_commit():
+                # Materialize the zero-valued sample while the labelsets state
+                # lock is held, so an interrupted registration never exposes a
+                # slot without its sample.
+                self._value = self._file.read_value(self._key)
+
             register_livesum_labelset(
                 os.environ.get('PROMETHEUS_MULTIPROC_DIR'),
-                metric_name, labelnames, labelvalues, max_labelsets, pid['value'])
-            # Make this process's zero-valued sample visible.
-            self._value = self._file.read_value(self._key)
+                metric_name, labelnames, labelvalues, max_labelsets, pid['value'],
+                generation=process_generation, before_commit=before_commit)
             self._registered = True
 
         def __ensure_registered(self):
@@ -125,6 +161,7 @@ def MultiProcessValue(process_identifier=os.getpid):
         def inc(self, amount):
             with lock:
                 self.__check_for_pid_change()
+                self.__verify_generation()
                 self.__ensure_registered()
                 self._value += amount
                 self._file.write_value(self._key, self._value)
@@ -132,6 +169,7 @@ def MultiProcessValue(process_identifier=os.getpid):
         def set(self, value):
             with lock:
                 self.__check_for_pid_change()
+                self.__verify_generation()
                 self.__ensure_registered()
                 self._value = value
                 self._file.write_value(self._key, self._value)
@@ -149,7 +187,22 @@ def MultiProcessValue(process_identifier=os.getpid):
             # TODO: Implement exemplars for multiprocess mode.
             return None
 
+        @staticmethod
+        def _verify_generation(generation):
+            # Raise ValueError unless the process is active at this generation.
+            verify_active_generation(
+                os.environ.get('PROMETHEUS_MULTIPROC_DIR'),
+                process_identifier(), generation)
+
     return MmapedValue
+
+
+def verify_process_generation(generation):
+    """Raise ValueError unless the current process is enabled at generation."""
+    verifier = getattr(ValueClass, '_verify_generation', None)
+    if verifier is None:
+        raise ValueError('process_generation requires multiprocess mode')
+    verifier(generation)
 
 
 def get_value_class():

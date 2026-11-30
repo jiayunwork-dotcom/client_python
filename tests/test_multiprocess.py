@@ -11,7 +11,9 @@ from prometheus_client.core import (
     CollectorRegistry, Counter, Gauge, Histogram, Sample, Summary,
 )
 from prometheus_client.multiprocess import (
-    _live_livesum_labelsets, mark_process_dead, MultiProcessCollector,
+    _active_generations, _live_labelsets_from_state, _live_livesum_labelsets,
+    _read_labelsets_state, activate_process, mark_process_dead,
+    MultiProcessCollector,
 )
 from prometheus_client.values import (
     get_value_class, MultiProcessValue, MutexValue,
@@ -571,6 +573,312 @@ class TestMultiProcessGaugeMaxLabelsets(unittest.TestCase):
         self.assertEqual(children - 1, results.count(1))
         live = _live_livesum_labelsets(self.tempdir)
         self.assertEqual(1, len(live['race']))
+
+
+class TestProcessGeneration(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.mkdtemp()
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = self.tempdir
+        values.ValueClass = MultiProcessValue(lambda: 100)
+        self.registry = CollectorRegistry()
+        self.collector = MultiProcessCollector(self.registry)
+
+    def tearDown(self):
+        os.environ.pop('PROMETHEUS_MULTIPROC_DIR', None)
+        shutil.rmtree(self.tempdir)
+        values.ValueClass = MutexValue
+
+    def _gauge(self, generation=1, name='g', labelnames=('l',), max_labelsets=1):
+        return Gauge(name, 'help', labelnames, registry=None,
+                     multiprocess_mode='livesum', max_labelsets=max_labelsets,
+                     process_generation=generation)
+
+    def _value(self, label='a', name='g'):
+        return self.registry.get_sample_value(name, {'l': label})
+
+    def test_activate_rejects_non_positive_integers(self):
+        for bad in (0, -1, True, False, 1.5, '1', None):
+            with self.assertRaises(ValueError):
+                activate_process(bad, 1, self.tempdir)
+            with self.assertRaises(ValueError):
+                activate_process(1, bad, self.tempdir)
+
+    def test_activate_defaults_to_multiprocess_dir(self):
+        activate_process(100, 1)
+        self.assertTrue(os.path.exists(
+            os.path.join(self.tempdir, 'gauge_livesum_labelsets.json')))
+
+    def test_activate_default_path_requires_directory(self):
+        del os.environ['PROMETHEUS_MULTIPROC_DIR']
+        with self.assertRaises(ValueError):
+            activate_process(100, 1)
+
+    def test_activate_from_empty_directory_selects_generation_mode(self):
+        activate_process(100, 1, self.tempdir)
+        state = _read_labelsets_state(self.tempdir)
+        self.assertEqual('generation', state['mode'])
+        self.assertEqual({'100': {'generation': 1, 'retired': False}},
+                         state['processes'])
+
+    def test_reactivating_current_generation_keeps_data(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge().labels('a').set(5)
+        activate_process(100, 1, self.tempdir)
+        self.assertEqual(5, self._value())
+
+    def test_larger_generation_retires_samples_and_slots(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge().labels('a').set(5)
+        self.assertEqual(5, self._value())
+        activate_process(100, 2, self.tempdir)
+        # Old sample is gone and its slot is released for reuse.
+        self.assertIsNone(self._value())
+        self.assertFalse(glob.glob(os.path.join(self.tempdir, 'gauge_livesum_100_g1.db')))
+        self._gauge(generation=2).labels('b').set(3)
+        self.assertEqual(3, self._value('b'))
+
+    def test_smaller_or_retired_generation_raises(self):
+        activate_process(100, 3, self.tempdir)
+        with self.assertRaises(ValueError):
+            activate_process(100, 2, self.tempdir)
+        mark_process_dead(100, self.tempdir, generation=3)
+        with self.assertRaises(ValueError):
+            activate_process(100, 3, self.tempdir)
+        # Reopening the directory does not change the decision.
+        collector = MultiProcessCollector(CollectorRegistry(), self.tempdir)
+        self.assertIsNotNone(collector)
+        with self.assertRaises(ValueError):
+            activate_process(100, 3, self.tempdir)
+        with self.assertRaises(ValueError):
+            activate_process(100, 2, self.tempdir)
+
+    def test_gauge_rejects_invalid_process_generation(self):
+        activate_process(100, 1, self.tempdir)
+        for bad in (0, -1, True, False, 1.5, '1'):
+            with self.assertRaises(ValueError):
+                Gauge('g', 'help', ['l'], registry=None,
+                      multiprocess_mode='livesum', max_labelsets=2,
+                      process_generation=bad)
+
+    def test_process_generation_requires_max_labelsets(self):
+        with self.assertRaises(ValueError):
+            Gauge('g', 'help', ['l'], registry=None,
+                  multiprocess_mode='livesum', process_generation=1)
+
+    def test_process_generation_requires_activation(self):
+        g = self._gauge()
+        with self.assertRaises(ValueError):
+            g.labels('a')
+
+    def test_operations_verify_generation(self):
+        activate_process(100, 1, self.tempdir)
+        g = self._gauge()
+        child = g.labels('a')
+        child.set(2)
+        # A newer generation takes over the pid while the old handle lives.
+        activate_process(100, 2, self.tempdir)
+        for operation in (lambda: g.labels('a'), lambda: child.inc(1),
+                          lambda: child.dec(1), lambda: child.set(4)):
+            with self.assertRaises(ValueError):
+                operation()
+        # Nothing was written, and no slot was taken by the stale handle.
+        self.assertIsNone(self._value())
+
+    def test_new_generation_starts_from_zero(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge().labels('a').set(9)
+        activate_process(100, 2, self.tempdir)
+        g2 = self._gauge(generation=2)
+        g2.labels('a')
+        self.assertEqual(0, self._value())
+
+    def test_other_pids_values_and_slots_survive(self):
+        activate_process(100, 1, self.tempdir)
+        activate_process(200, 1, self.tempdir)
+        self._gauge(max_labelsets=2).labels('a').set(1)
+        values.ValueClass = MultiProcessValue(lambda: 200)
+        g2 = self._gauge(max_labelsets=2)
+        g2.labels('a').set(2)
+        g2.labels('b').set(3)
+        # Retiring pid 100 keeps pid 200's value and occupancy intact.
+        mark_process_dead(100, self.tempdir, generation=1)
+        self.assertEqual(2, self._value('a'))
+        self.assertEqual(3, self._value('b'))
+        with self.assertRaises(ValueError):
+            g2.labels('c')
+
+    def test_mark_process_dead_generation_must_match(self):
+        activate_process(100, 2, self.tempdir)
+        self._gauge(generation=2).labels('a').set(4)
+        mark_process_dead(100, self.tempdir, generation=1)  # stale
+        self.assertEqual(4, self._value())
+        mark_process_dead(100, self.tempdir, generation=3)  # future
+        self.assertEqual(4, self._value())
+        mark_process_dead(100, self.tempdir, generation=2)  # current
+        self.assertIsNone(self._value())
+
+    def test_mark_process_dead_without_generation_ignores_generation_data(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge().labels('a').set(4)
+        mark_process_dead(100, self.tempdir)
+        self.assertEqual(4, self._value())
+        self.assertEqual({('100', 1)}, _active_generations(
+            _read_labelsets_state(self.tempdir)))
+
+    def test_mark_process_dead_generation_argument_validated(self):
+        activate_process(100, 1, self.tempdir)
+        for bad in (0, -1, True, False, 1.5, '1'):
+            with self.assertRaises(ValueError):
+                mark_process_dead(100, self.tempdir, generation=bad)
+
+    def test_late_exit_does_not_delete_reused_pid_data(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge().labels('a').set(1)
+        # The process exits and the pid is reused for a new generation.
+        mark_process_dead(100, self.tempdir, generation=1)
+        activate_process(100, 2, self.tempdir)
+        self._gauge(generation=2).labels('a').set(7)
+        self.assertEqual(7, self._value())
+        # A late notification for the old generation is a no-op.
+        mark_process_dead(100, self.tempdir, generation=1)
+        self.assertEqual(7, self._value())
+
+    def test_generation_mode_requires_empty_or_generation_directory(self):
+        # A directory already using limited gauges without generations
+        # cannot silently switch modes.
+        Gauge('g', 'help', ['l'], registry=None,
+              multiprocess_mode='livesum', max_labelsets=2).labels('a').set(1)
+        with self.assertRaises(ValueError):
+            activate_process(100, 1, self.tempdir)
+
+    def test_legacy_gauge_rejected_in_generation_directory(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge().labels('a')
+        with self.assertRaises(ValueError):
+            Gauge('g', 'help', ['l'], registry=None,
+                  multiprocess_mode='livesum', max_labelsets=1).labels('b')
+
+    def test_generation_exit_on_legacy_directory_is_noop(self):
+        Gauge('g', 'help', ['l'], registry=None,
+              multiprocess_mode='livesum', max_labelsets=2).labels('a').set(3)
+        self.assertEqual(3, self._value())
+        mark_process_dead(100, self.tempdir, generation=1)
+        self.assertEqual(3, self._value())
+        self.assertEqual('legacy', _read_labelsets_state(self.tempdir)['mode'])
+
+    def test_activate_on_empty_legacy_state_switches_mode(self):
+        # A directory whose state file exists but holds no limited metrics can
+        # still adopt generation mode.
+        from prometheus_client.multiprocess import _write_labelsets_state
+        _write_labelsets_state(self.tempdir, {'mode': 'legacy', 'metrics': {}})
+        activate_process(100, 1, self.tempdir)
+        self.assertEqual('generation', _read_labelsets_state(self.tempdir)['mode'])
+
+    def test_collect_sums_only_active_generations(self):
+        activate_process(100, 1, self.tempdir)
+        g1 = self._gauge(generation=1, max_labelsets=2)
+        g1.labels('a').set(5)
+        activate_process(200, 1, self.tempdir)
+        values.ValueClass = MultiProcessValue(lambda: 200)
+        g2 = self._gauge(generation=1, max_labelsets=2)
+        g2.labels('a').set(7)
+        self.assertEqual(12, self._value())
+        # Retiring one generation removes exactly its contribution.
+        mark_process_dead(100, self.tempdir, generation=1)
+        self.assertEqual(7, self._value())
+
+    def test_collect_never_lists_a_slot_whose_sample_is_gone(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge().labels('a').set(5)
+        # Retire the generation, then collect: neither sample nor slot shows.
+        mark_process_dead(100, self.tempdir, generation=1)
+        metrics = {m.name: m for m in self.collector.collect()}
+        self.assertEqual([], metrics['g'].samples if 'g' in metrics else [])
+
+    def test_interrupted_registration_leaves_no_orphaned_slot(self):
+        activate_process(100, 1, self.tempdir)
+        from prometheus_client.multiprocess import register_livesum_labelset
+
+        # Simulate a crash right before the state is committed.
+        with self.assertRaises(RuntimeError):
+            register_livesum_labelset(
+                self.tempdir, 'g', ['l'], ['a'], 1, 100, generation=1,
+                before_commit=lambda: (_ for _ in ()).throw(RuntimeError()))
+        state = _read_labelsets_state(self.tempdir)
+        self.assertEqual({}, state['metrics'].get('g', {}).get('labelsets', {}))
+        # The slot is still free, so a different labelset can be registered.
+        self._gauge(max_labelsets=1).labels('b').set(1)
+        self.assertEqual(1, self._value('b'))
+
+    def test_interrupted_exit_shows_complete_state_on_reopen(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge(max_labelsets=2).labels('a').set(5)
+        # Corrupting the state write must leave the old complete state intact.
+        from prometheus_client import multiprocess
+        original = multiprocess._write_labelsets_state
+
+        def failing_write(path, state):
+            raise OSError('disk full')
+
+        multiprocess._write_labelsets_state = failing_write
+        try:
+            with self.assertRaises(OSError):
+                mark_process_dead(100, self.tempdir, generation=1)
+        finally:
+            multiprocess._write_labelsets_state = original
+        # The before-state is still complete and visible after reopening.
+        collector = MultiProcessCollector(CollectorRegistry(), self.tempdir)
+        value = {m.name: m for m in collector.collect()}['g'].samples
+        self.assertEqual([Sample('g', {'l': 'a'}, 5.0)], value)
+
+    def test_collection_straddling_a_generation_switch_is_consistent(self):
+        activate_process(100, 1, self.tempdir)
+        self._gauge(max_labelsets=2).labels('a').set(5)
+        # Snapshot state, then observe the switch happening before we read.
+        state = _read_labelsets_state(self.tempdir)
+        activate_process(100, 2, self.tempdir)
+        self._gauge(generation=2, max_labelsets=2).labels('a').set(9)
+        files = glob.glob(os.path.join(self.tempdir, '*.db'))
+        metrics = {
+            m.name: m for m in self.collector.merge(
+                files,
+                live_labelsets=_live_labelsets_from_state(state),
+                active_generations=_active_generations(state))
+        }
+        self.assertEqual([], metrics['g'].samples)
+
+    def test_concurrent_collect_during_switches_never_errors(self):
+        import threading
+        activate_process(100, 1, self.tempdir)
+        self._gauge(generation=1, max_labelsets=2).labels('a').set(1)
+        stop = []
+        errors = []
+
+        def reader():
+            registry = CollectorRegistry()
+            collector = MultiProcessCollector(registry)
+            while not stop:
+                try:
+                    for metric in collector.collect():
+                        for sample in metric.samples:
+                            if metric.name == 'g':
+                                # The sample's labelset must always be live.
+                                self.assertIn(sample.labels['l'], ('a', 'b'))
+                except Exception as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        try:
+            for generation in range(2, 30):
+                activate_process(100, generation, self.tempdir)
+                g = self._gauge(generation=generation, max_labelsets=2)
+                g.labels('a' if generation % 2 else 'b').set(generation)
+                mark_process_dead(100, self.tempdir, generation=generation)
+        finally:
+            stop.append(True)
+            thread.join()
+        self.assertEqual([], errors)
 
 
 class TestMmapedDict(unittest.TestCase):

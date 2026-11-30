@@ -351,6 +351,13 @@ class Gauge(MetricWrapperBase):
      sharing the multiprocess directory, calls to labels() with a new
      labelset raise ValueError until mark_process_dead frees slots held by
      dead processes.
+
+     A limited gauge may additionally pin itself to a process_generation, a
+     positive integer set up with multiprocess.activate_process(). A process
+     whose pid has been reused for a newer generation, or whose generation
+     has been retired with mark_process_dead, gets ValueError from labels(),
+     inc(), dec() and set() instead of touching the newer generation's data
+     or slots.
     """
     _type = 'gauge'
     _MULTIPROC_MODES = frozenset(('min', 'max', 'livesum', 'liveall', 'all'))
@@ -366,6 +373,7 @@ class Gauge(MetricWrapperBase):
                  _labelvalues: Optional[Sequence[str]] = None,
                  multiprocess_mode: str = 'all',
                  max_labelsets: Optional[int] = None,
+                 process_generation: Optional[int] = None,
                  ):
         self._multiprocess_mode = multiprocess_mode
         if multiprocess_mode not in self._MULTIPROC_MODES:
@@ -382,7 +390,16 @@ class Gauge(MetricWrapperBase):
                 raise ValueError("max_labelsets can only be used with multiprocess_mode='livesum'")
             if not values.ValueClass._multiprocess:
                 raise ValueError('max_labelsets can only be used in multiprocess mode')
+        if process_generation is not None:
+            # Booleans are not integers for the purpose of this check.
+            if isinstance(process_generation, bool) or not isinstance(process_generation, int) \
+                    or process_generation <= 0:
+                raise ValueError('process_generation must be a positive integer or None')
+            if max_labelsets is None:
+                raise ValueError(
+                    'process_generation can only be used on a Gauge with max_labelsets')
         self._max_labelsets = max_labelsets
+        self._process_generation = process_generation
         super().__init__(
             name=name,
             documentation=documentation,
@@ -395,27 +412,42 @@ class Gauge(MetricWrapperBase):
         )
         self._kwargs['multiprocess_mode'] = self._multiprocess_mode
         self._kwargs['max_labelsets'] = self._max_labelsets
+        self._kwargs['process_generation'] = self._process_generation
+
+    def _verify_process_generation(self) -> None:
+        if self._process_generation is not None:
+            # A retired or superseded generation must not touch the directory.
+            values.verify_process_generation(self._process_generation)
 
     def _metric_init(self) -> None:
         self._value = values.ValueClass(
             self._type, self._name, self._name, self._labelnames, self._labelvalues,
             multiprocess_mode=self._multiprocess_mode,
             max_labelsets=self._max_labelsets,
+            process_generation=self._process_generation,
         )
+
+    def labels(self, *labelvalues: Any, **labelkwargs: Any) -> 'Gauge':
+        if self._process_generation is not None:
+            self._verify_process_generation()
+        return super().labels(*labelvalues, **labelkwargs)
 
     def inc(self, amount: float = 1) -> None:
         """Increment gauge by the given amount."""
         self._raise_if_not_observable()
+        self._verify_process_generation()
         self._value.inc(amount)
 
     def dec(self, amount: float = 1) -> None:
         """Decrement gauge by the given amount."""
         self._raise_if_not_observable()
+        self._verify_process_generation()
         self._value.inc(-amount)
 
     def set(self, value: float) -> None:
         """Set gauge to the given value."""
         self._raise_if_not_observable()
+        self._verify_process_generation()
         self._value.set(float(value))
 
     def set_to_current_time(self) -> None:

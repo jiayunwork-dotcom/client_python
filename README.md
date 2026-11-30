@@ -661,6 +661,61 @@ pid is reused is harmless, and a worker that restarts with an uncleaned pid
 keeps its slots. Each collection sums the values of a labelset over the live
 workers and never mixes labelsets that never coexisted.
 
+**Reused pids: bounding state by process generation**:
+
+A process manager may start a worker, have it exit, and later hand the same
+pid to a brand-new worker. A late exit notification for the old worker must
+not delete the new worker's samples or free its slots. When this can happen,
+give every process incarnation a *generation* and select the generation-based
+mode for the directory before creating any limited gauge:
+
+```python
+from prometheus_client import Gauge, multiprocess
+
+# In the process manager, once per incarnation, before starting the worker.
+multiprocess.activate_process(pid=worker_pid, generation=incarnation)
+
+# In the worker, declare every limited gauge with the same generation.
+IN_PROGRESS = Gauge(
+    "inprogress_requests", "In-progress requests", ["path"],
+    multiprocess_mode='livesum', max_labelsets=100,
+    process_generation=incarnation)
+
+# In the manager's child_exit hook, report exactly which incarnation exited.
+def child_exit(server, worker):
+    multiprocess.mark_process_dead(
+        worker.pid, generation=worker_incarnation)
+```
+
+`activate_process(pid, generation, path=None)` takes positive integers (booleans
+are rejected) and defaults `path` to the current `PROMETHEUS_MULTIPROC_DIR`.
+Enabling the same pid and generation again keeps its data. Enabling a larger
+generation retires the previous one of that pid, dropping its samples and its
+labelset slots together; a smaller generation, or one that was already retired,
+raises `ValueError` — including after the directory is reopened, as the
+decision is persisted.
+
+`process_generation` is only valid on a `max_labelsets` gauge in multiprocess
+mode with `multiprocess_mode='livesum'`; anything else raises `ValueError`.
+Every `labels()` call and every `inc`/`dec`/`set` checks that the *actual*
+pid is still enabled at that generation, and raises `ValueError` (leaving the
+samples and slots alone) if a newer incarnation has taken over the pid. The
+first registration of a new generation starts from zero.
+
+`mark_process_dead(pid, generation=generation, path=None)` retires only the
+currently enabled generation; any other exit notification is a no-op, so a
+late report cannot destroy a reused pid's data. Omitting `generation` keeps
+the previous behaviour and only cleans up legacy (generation-less) data.
+
+The generation mode is chosen when the directory is still empty; a directory
+that already holds legacy `max_labelsets` gauges cannot switch to it, and the
+limited gauges in one directory must all agree. Gauges that omit
+`process_generation` behave exactly as before. `MultiProcessCollector.collect()`
+still sums values, and takes a consistent point-in-time view of the samples
+and their slots even while generations are switched, labelsets are registered
+or processes are reported dead, so an interrupted operation is only ever seen
+whole — either entirely before or entirely after.
+
 
 ## Parser
 
