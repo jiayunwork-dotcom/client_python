@@ -3,6 +3,7 @@ from threading import Lock
 import warnings
 
 from .mmap_dict import mmap_key, MmapedDict
+from .multiprocess import register_livesum_labelset
 
 
 class MutexValue:
@@ -57,8 +58,8 @@ def MultiProcessValue(process_identifier=os.getpid):
 
         _multiprocess = True
 
-        def __init__(self, typ, metric_name, name, labelnames, labelvalues, multiprocess_mode='', **kwargs):
-            self._params = typ, metric_name, name, labelnames, labelvalues, multiprocess_mode
+        def __init__(self, typ, metric_name, name, labelnames, labelvalues, multiprocess_mode='', max_labelsets=None, **kwargs):
+            self._params = typ, metric_name, name, labelnames, labelvalues, multiprocess_mode, max_labelsets
             # This deprecation warning can go away in a few releases when removing the compatibility
             if 'prometheus_multiproc_dir' in os.environ and 'PROMETHEUS_MULTIPROC_DIR' not in os.environ:
                 os.environ['PROMETHEUS_MULTIPROC_DIR'] = os.environ['prometheus_multiproc_dir']
@@ -66,10 +67,14 @@ def MultiProcessValue(process_identifier=os.getpid):
             with lock:
                 self.__check_for_pid_change()
                 self.__reset()
+                if max_labelsets is not None:
+                    # Claim a slot for this labelset before the sample becomes
+                    # visible. Raises ValueError if no slot is available.
+                    self.__register()
                 values.append(self)
 
         def __reset(self):
-            typ, metric_name, name, labelnames, labelvalues, multiprocess_mode = self._params
+            typ, metric_name, name, labelnames, labelvalues, multiprocess_mode, max_labelsets = self._params
             if typ == 'gauge':
                 file_prefix = typ + '_' + multiprocess_mode
             else:
@@ -82,7 +87,29 @@ def MultiProcessValue(process_identifier=os.getpid):
                 files[file_prefix] = MmapedDict(filename)
             self._file = files[file_prefix]
             self._key = mmap_key(metric_name, name, labelnames, labelvalues)
+            if max_labelsets is None:
+                self._registered = True
+                self._value = self._file.read_value(self._key)
+            else:
+                # Registration is deferred to the first inc/dec/set, so that a
+                # fork() alone does not produce samples for the child process.
+                self._registered = False
+                self._value = 0.0
+
+        def __register(self):
+            # Lock must be held by the caller.
+            typ, metric_name, name, labelnames, labelvalues, multiprocess_mode, max_labelsets = self._params
+            register_livesum_labelset(
+                os.environ.get('PROMETHEUS_MULTIPROC_DIR'),
+                metric_name, labelnames, labelvalues, max_labelsets, pid['value'])
+            # Make this process's zero-valued sample visible.
             self._value = self._file.read_value(self._key)
+            self._registered = True
+
+        def __ensure_registered(self):
+            # Lock must be held by the caller.
+            if not self._registered:
+                self.__register()
 
         def __check_for_pid_change(self):
             actual_pid = process_identifier()
@@ -98,12 +125,14 @@ def MultiProcessValue(process_identifier=os.getpid):
         def inc(self, amount):
             with lock:
                 self.__check_for_pid_change()
+                self.__ensure_registered()
                 self._value += amount
                 self._file.write_value(self._key, self._value)
 
         def set(self, value):
             with lock:
                 self.__check_for_pid_change()
+                self.__ensure_registered()
                 self._value = value
                 self._file.write_value(self._key, self._value)
 

@@ -1,3 +1,4 @@
+import gc
 import glob
 import os
 import shutil
@@ -10,7 +11,7 @@ from prometheus_client.core import (
     CollectorRegistry, Counter, Gauge, Histogram, Sample, Summary,
 )
 from prometheus_client.multiprocess import (
-    mark_process_dead, MultiProcessCollector,
+    _live_livesum_labelsets, mark_process_dead, MultiProcessCollector,
 )
 from prometheus_client.values import (
     get_value_class, MultiProcessValue, MutexValue,
@@ -28,6 +29,9 @@ class TestMultiProcessDeprecation(unittest.TestCase):
         shutil.rmtree(self.tempdir)
 
     def test_deprecation_warning(self):
+        # Collect cyclic garbage (e.g. mmap files of earlier tests) now, so
+        # that a GC during this test does not record stray ResourceWarnings.
+        gc.collect()
         os.environ['prometheus_multiproc_dir'] = self.tempdir
         with warnings.catch_warnings(record=True) as w:
             values.ValueClass = get_value_class()
@@ -302,6 +306,271 @@ class TestMultiProcess(unittest.TestCase):
             os.path.join(self.tempdir, 'gauge_liveall_9999999.db'),
             os.path.join(self.tempdir, 'gauge_livesum_9999999.db'),
         ]))
+
+
+class TestMultiProcessGaugeMaxLabelsets(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.mkdtemp()
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = self.tempdir
+        values.ValueClass = MultiProcessValue(lambda: 123)
+        self.registry = CollectorRegistry()
+        self.collector = MultiProcessCollector(self.registry)
+
+    def tearDown(self):
+        del os.environ['PROMETHEUS_MULTIPROC_DIR']
+        shutil.rmtree(self.tempdir)
+        values.ValueClass = MutexValue
+
+    def _gauge(self, name='g', labelnames=('l',), max_labelsets=1):
+        return Gauge(name, 'help', labelnames, registry=None,
+                     multiprocess_mode='livesum', max_labelsets=max_labelsets)
+
+    def test_rejects_invalid_max_labelsets(self):
+        # Booleans are not integers here, and floats are rejected even if integral.
+        for bad in ('2', 2.0, 1.5, True, False, -1, -100):
+            with self.assertRaises(ValueError):
+                Gauge('g', 'help', ['l'], registry=None,
+                      multiprocess_mode='livesum', max_labelsets=bad)
+
+    def test_rejects_max_labelsets_without_labelnames(self):
+        with self.assertRaises(ValueError):
+            Gauge('g', 'help', registry=None,
+                  multiprocess_mode='livesum', max_labelsets=2)
+
+    def test_rejects_max_labelsets_for_other_modes(self):
+        for mode in ('all', 'liveall', 'min', 'max'):
+            with self.assertRaises(ValueError):
+                Gauge('g', 'help', ['l'], registry=None,
+                      multiprocess_mode=mode, max_labelsets=2)
+
+    def test_rejects_max_labelsets_when_not_multiprocess(self):
+        values.ValueClass = MutexValue
+        with self.assertRaises(ValueError):
+            Gauge('g', 'help', ['l'], registry=None,
+                  multiprocess_mode='livesum', max_labelsets=2)
+
+    def test_max_labelsets_none_behaves_as_before(self):
+        g1 = Gauge('g', 'help', ['l'], registry=None, multiprocess_mode='livesum')
+        g2 = Gauge('h', 'help', ['l'], registry=None,
+                   multiprocess_mode='livesum', max_labelsets=None)
+        for i in range(5):
+            g1.labels(str(i)).set(i)
+            g2.labels(str(i)).set(i)
+        self.assertEqual(4, self.registry.get_sample_value('g', {'l': '4'}))
+        self.assertEqual(4, self.registry.get_sample_value('h', {'l': '4'}))
+
+    def test_max_labelsets_zero_allows_no_labelsets(self):
+        g = self._gauge(max_labelsets=0)
+        with self.assertRaises(ValueError):
+            g.labels('a')
+
+    def test_labels_makes_zero_value_visible(self):
+        g = self._gauge()
+        g.labels('a')
+        self.assertEqual(0, self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_limit_enforced(self):
+        g = self._gauge()
+        g.labels('a').set(5)
+        with self.assertRaises(ValueError):
+            g.labels('b')
+        # No sample was added and the existing value is unchanged.
+        self.assertIsNone(self.registry.get_sample_value('g', {'l': 'b'}))
+        self.assertEqual(5, self.registry.get_sample_value('g', {'l': 'a'}))
+        # Retrying the rejected labelset keeps failing without side effects.
+        with self.assertRaises(ValueError):
+            g.labels('b')
+        # The registered labelset keeps working.
+        g.labels('a').inc(2)
+        self.assertEqual(7, self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_same_labelset_counts_once_across_processes(self):
+        g1 = self._gauge()
+        g1.labels('a').set(1)
+        values.ValueClass = MultiProcessValue(lambda: 456)
+        g2 = self._gauge()
+        # The same labelset takes only one slot, even per-process samples.
+        g2.labels('a').set(2)
+        with self.assertRaises(ValueError):
+            g2.labels('b')
+        self.assertEqual(3, self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_label_values_are_stringified_for_slots(self):
+        g = self._gauge()
+        g.labels(1).set(1)
+        self.assertIs(g.labels(1), g.labels('1'))
+        with self.assertRaises(ValueError):
+            g.labels(2)
+
+    def test_label_name_order_does_not_matter(self):
+        g1 = Gauge('g', 'help', ['a', 'b'], registry=None,
+                   multiprocess_mode='livesum', max_labelsets=1)
+        g1.labels(a='1', b='2').set(1)
+        values.ValueClass = MultiProcessValue(lambda: 456)
+        g2 = Gauge('g', 'help', ['b', 'a'], registry=None,
+                   multiprocess_mode='livesum', max_labelsets=1)
+        # Same label names and values, so only one slot is used.
+        g2.labels(b='2', a='1').set(2)
+        with self.assertRaises(ValueError):
+            g2.labels(b='3', a='1')
+        self.assertEqual(3, self.registry.get_sample_value('g', {'a': '1', 'b': '2'}))
+
+    def test_conflicting_configuration_rejected(self):
+        # Processes sharing a directory and a full metric name must agree on
+        # the label names and the limit.
+        g1 = self._gauge(max_labelsets=1)
+        g1.labels('a')
+        values.ValueClass = MultiProcessValue(lambda: 456)
+        g2 = self._gauge(max_labelsets=2)
+        with self.assertRaises(ValueError):
+            g2.labels('a')
+        g3 = self._gauge(labelnames=('other',), max_labelsets=1)
+        with self.assertRaises(ValueError):
+            g3.labels('a')
+
+    def test_fork_does_not_register_until_first_mutation(self):
+        pid = 0
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        g = self._gauge()
+        child = g.labels('a')
+        child.inc(5)
+        pid = 1  # fork()
+        # The fork alone produced no samples for the child process.
+        self.assertEqual(5, self.registry.get_sample_value('g', {'l': 'a'}))
+        self.assertEqual(
+            [], [f for f in os.listdir(self.tempdir) if f.endswith('_1.db')])
+        # The first mutation in the child registers the labelset for it.
+        child.inc(1)
+        self.assertEqual(6, self.registry.get_sample_value('g', {'l': 'a'}))
+        # The child now holds the slot, so it survives the parent's exit.
+        mark_process_dead(0, self.tempdir)
+        self.assertEqual(1, self.registry.get_sample_value('g', {'l': 'a'}))
+        pid = 2
+        g2 = self._gauge()
+        with self.assertRaises(ValueError):
+            g2.labels('b')
+        g2.labels('a').set(3)
+        self.assertEqual(4, self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_child_registers_after_parent_cleanup(self):
+        pid = 0
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        g = self._gauge()
+        child = g.labels('a')
+        child.inc(3)
+        pid = 1  # fork()
+        # The parent exits and is cleaned up before the child's first write.
+        mark_process_dead(0, self.tempdir)
+        child.set(2)
+        self.assertEqual(2, self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_child_registration_can_be_rejected(self):
+        pid = 0
+        values.ValueClass = MultiProcessValue(lambda: pid)
+        g = self._gauge()
+        child = g.labels('a')
+        child.inc(3)
+        pid = 1  # fork()
+        mark_process_dead(0, self.tempdir)  # the slot is freed
+        pid = 2  # another process takes it with a different labelset
+        other = self._gauge()
+        other.labels('b').set(7)
+        pid = 1  # back to the child, which has not registered yet
+        with self.assertRaises(ValueError):
+            child.inc(1)
+        # The rejected call added no sample and changed no value.
+        self.assertEqual(7, self.registry.get_sample_value('g', {'l': 'b'}))
+        self.assertIsNone(self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_mark_process_dead_releases_only_unheld_slots(self):
+        g1 = self._gauge()
+        g1.labels('a').set(1)
+        values.ValueClass = MultiProcessValue(lambda: 456)
+        g2 = self._gauge()
+        g2.labels('a').set(2)
+        mark_process_dead(123, self.tempdir)
+        # 456 still uses the labelset, so its slot is not released.
+        with self.assertRaises(ValueError):
+            g2.labels('b')
+        self.assertEqual(2, self.registry.get_sample_value('g', {'l': 'a'}))
+        # Reporting the same exit again before pid reuse is harmless.
+        mark_process_dead(123, self.tempdir)
+        with self.assertRaises(ValueError):
+            g2.labels('b')
+        # Once the last holder is gone the slot is released.
+        mark_process_dead(456, self.tempdir)
+        values.ValueClass = MultiProcessValue(lambda: 789)
+        g3 = self._gauge()
+        g3.labels('b').set(4)
+        self.assertEqual(4, self.registry.get_sample_value('g', {'l': 'b'}))
+        self.assertIsNone(self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_restart_reuses_uncleaned_occupancy(self):
+        g1 = self._gauge()
+        g1.labels('a').set(7)
+        # The process restarts with the same pid before any cleanup happened.
+        values.ValueClass = MultiProcessValue(lambda: 123)
+        g2 = self._gauge()
+        g2.labels('a')
+        with self.assertRaises(ValueError):
+            g2.labels('b')
+        # The value left behind by the previous incarnation is still there.
+        self.assertEqual(7, self.registry.get_sample_value('g', {'l': 'a'}))
+
+    def test_collect_lists_only_coexisting_labelsets(self):
+        g1 = self._gauge()
+        g1.labels('a').set(5)
+        self.assertEqual(5, self.registry.get_sample_value('g', {'l': 'a'}))
+        # 'a' is cleaned up before 'b' is registered: they never coexist.
+        mark_process_dead(123, self.tempdir)
+        values.ValueClass = MultiProcessValue(lambda: 456)
+        g2 = self._gauge()
+        g2.labels('b').set(7)
+        metrics = {m.name: m for m in self.collector.collect()}
+        self.assertEqual([Sample('g', {'l': 'b'}, 7.0)], metrics['g'].samples)
+
+    def test_collect_uses_point_in_time_snapshot(self):
+        g1 = self._gauge(max_labelsets=2)
+        g1.labels('a').set(5)
+        # Snapshot taken before 'b' is registered.
+        live = _live_livesum_labelsets(self.tempdir)
+        values.ValueClass = MultiProcessValue(lambda: 456)
+        g2 = self._gauge(max_labelsets=2)
+        g2.labels('b').set(7)
+        files = glob.glob(os.path.join(self.tempdir, '*.db'))
+        metrics = {
+            m.name: m for m in self.collector.merge(files, live_labelsets=live)
+        }
+        # 'b' was not registered when the snapshot was taken.
+        self.assertEqual([Sample('g', {'l': 'a'}, 5.0)], metrics['g'].samples)
+        # A fresh collection sees both, as they now coexist.
+        metrics = {m.name: m for m in self.collector.collect()}
+        self.assertEqual(
+            [Sample('g', {'l': 'a'}, 5.0), Sample('g', {'l': 'b'}, 7.0)],
+            sorted(metrics['g'].samples, key=lambda s: s.labels['l']))
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'test requires os.fork')
+    def test_processes_racing_for_last_slot_have_single_winner(self):
+        values.ValueClass = MultiProcessValue()  # real pids
+        children = 4
+        pids = []
+        for i in range(children):
+            pid = os.fork()
+            if pid == 0:  # child
+                try:
+                    g = Gauge('race', 'help', ['l'], registry=None,
+                              multiprocess_mode='livesum', max_labelsets=1)
+                    g.labels('c%d' % i)
+                    os._exit(0)
+                except ValueError:
+                    os._exit(1)
+            pids.append(pid)
+        results = [os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for pid in pids]
+        # Only one of the new labelsets could be registered.
+        self.assertEqual(1, results.count(0))
+        self.assertEqual(children - 1, results.count(1))
+        live = _live_livesum_labelsets(self.tempdir)
+        self.assertEqual(1, len(live['race']))
 
 
 class TestMmapedDict(unittest.TestCase):

@@ -625,6 +625,42 @@ from prometheus_client import Gauge
 IN_PROGRESS = Gauge("inprogress_requests", "help", multiprocess_mode='livesum')
 ```
 
+**Bounding label cardinality (`max_labelsets`)**:
+
+A `livesum` gauge with labels can bound how many distinct labelsets are in
+use across all workers, so that a label with unbounded values (such as a
+request path) cannot grow the metrics files without limit:
+
+```python
+from prometheus_client import Gauge
+
+IN_PROGRESS = Gauge(
+    "inprogress_requests", "In-progress requests", ["path"],
+    multiprocess_mode='livesum', max_labelsets=100)
+```
+
+`max_labelsets` must be a non-negative integer or `None` (the default, no
+limit); booleans are not accepted. It is only valid for a gauge that has
+label names, runs in multiprocess mode, and uses
+`multiprocess_mode='livesum'` — anything else raises `ValueError` at
+construction time.
+
+All workers sharing a `PROMETHEUS_MULTIPROC_DIR` must declare the metric with
+the same label names and the same limit. A labelset that is in use counts
+once against the limit, no matter how many workers have a sample for it.
+When a worker calls `labels()` with a new labelset and all slots are taken,
+the call raises `ValueError` and nothing is recorded; existing labelsets are
+unaffected. The first successful `labels()` call in a process exposes the
+sample with value zero. After a `fork()`, an inherited handle registers the
+labelset for the child process upon its first `inc`/`dec`/`set`.
+
+Slots are held until `multiprocess.mark_process_dead(pid)` reports the exit
+of the last worker using the labelset, so make sure the `child_exit` hook
+from step 3 is configured. Reporting the same exit more than once before the
+pid is reused is harmless, and a worker that restarts with an uncleaned pid
+keeps its slots. Each collection sums the values of a labelset over the live
+workers and never mixes labelsets that never coexisted.
+
 
 ## Parser
 

@@ -344,6 +344,13 @@ class Gauge(MetricWrapperBase):
         d = Gauge('data_objects', 'Number of objects')
         my_dict = {}
         d.set_function(lambda: len(my_dict))
+
+     In multiprocess mode with multiprocess_mode='livesum', the number of
+     distinct labelsets can be bounded with max_labelsets, a non-negative
+     integer. Once that many labelsets are in use across all processes
+     sharing the multiprocess directory, calls to labels() with a new
+     labelset raise ValueError until mark_process_dead frees slots held by
+     dead processes.
     """
     _type = 'gauge'
     _MULTIPROC_MODES = frozenset(('min', 'max', 'livesum', 'liveall', 'all'))
@@ -358,10 +365,24 @@ class Gauge(MetricWrapperBase):
                  registry: Optional[CollectorRegistry] = REGISTRY,
                  _labelvalues: Optional[Sequence[str]] = None,
                  multiprocess_mode: str = 'all',
+                 max_labelsets: Optional[int] = None,
                  ):
         self._multiprocess_mode = multiprocess_mode
         if multiprocess_mode not in self._MULTIPROC_MODES:
             raise ValueError('Invalid multiprocess mode: ' + multiprocess_mode)
+        if max_labelsets is not None:
+            # Booleans are not integers for the purpose of this check.
+            if isinstance(max_labelsets, bool) or not isinstance(max_labelsets, int):
+                raise ValueError('max_labelsets must be a non-negative integer or None')
+            if max_labelsets < 0:
+                raise ValueError('max_labelsets must be a non-negative integer or None')
+            if not labelnames:
+                raise ValueError('max_labelsets can only be used on a Gauge with label names')
+            if multiprocess_mode != 'livesum':
+                raise ValueError("max_labelsets can only be used with multiprocess_mode='livesum'")
+            if not values.ValueClass._multiprocess:
+                raise ValueError('max_labelsets can only be used in multiprocess mode')
+        self._max_labelsets = max_labelsets
         super().__init__(
             name=name,
             documentation=documentation,
@@ -373,11 +394,13 @@ class Gauge(MetricWrapperBase):
             _labelvalues=_labelvalues,
         )
         self._kwargs['multiprocess_mode'] = self._multiprocess_mode
+        self._kwargs['max_labelsets'] = self._max_labelsets
 
     def _metric_init(self) -> None:
         self._value = values.ValueClass(
             self._type, self._name, self._name, self._labelnames, self._labelvalues,
-            multiprocess_mode=self._multiprocess_mode
+            multiprocess_mode=self._multiprocess_mode,
+            max_labelsets=self._max_labelsets,
         )
 
     def inc(self, amount: float = 1) -> None:
